@@ -1,0 +1,88 @@
+From aca389f880be21faf712e1c774ffd72d5577d457 Mon Sep 17 00:00:00 2001
+From: Mario Paja <mariopaja@hotmail.com>
+Date: Tue, 1 Dec 2026 13:52:51 +0100
+Subject: [PATCH 1/4] drivers: usb: uhc_dwc2: allow vendors to force the
+ full-speed PHY
+
+The PHY is selected based on the high-speed PHY type reported in GHWCFG2.
+Some SoCs report a high-speed interface although the port is wired to the
+built-in full-speed PHY, which then gets deselected and the frame interval
+is calculated for the wrong PHY clock.
+
+Add a vendor quirk flag to force the use of the full-speed PHY.
+---
+ drivers/usb/uhc/uhc_dwc2.c | 23 +++++++++++++++++++----
+ drivers/usb/uhc/uhc_dwc2.h |  2 ++
+ 2 files changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/usb/uhc/uhc_dwc2.c b/drivers/usb/uhc/uhc_dwc2.c
+index 99d4ca76e0a..baaea0a1f58 100644
+--- a/drivers/usb/uhc/uhc_dwc2.c
++++ b/drivers/usb/uhc/uhc_dwc2.c
+@@ -290,8 +290,23 @@ static int dwc2_flush_tx_fifo(struct usb_dwc2_reg *const base, const uint8_t fnu
+ 	return 0;
+ }
+ 
+-static void dwc2_config_timings(struct usb_dwc2_reg *const base)
++/* The built-in FS PHY is used, either because the core has nothing else or
++ * because the vendor wired the port to it although the core reports a HS PHY.
++ */
++static bool dwc2_uses_fs_phy(const struct device *dev, const uint32_t ghwcfg2)
++{
++	const struct uhc_dwc2_config *const config = dev->config;
++
++	if (config->quirks != NULL && config->quirks->force_fs_phy) {
++		return true;
++	}
++
++	return usb_dwc2_get_ghwcfg2_hsphytype(ghwcfg2) == USB_DWC2_GHWCFG2_HSPHYTYPE_NO_HS;
++}
++
++static void dwc2_config_timings(const struct device *dev)
+ {
++	struct usb_dwc2_reg *const base = uhc_dwc2_get_base(dev);
+ 	uint32_t gusbcfg = sys_read32((mem_addr_t)&base->gusbcfg);
+ 	uint32_t ghwcfg2 = sys_read32((mem_addr_t)&base->ghwcfg2);
+ 	uint32_t hcfg = sys_read32((mem_addr_t)&base->hcfg);
+@@ -300,7 +315,7 @@ static void dwc2_config_timings(struct usb_dwc2_reg *const base)
+ 	uint32_t phy_clock_mhz = 0;
+ 	uint32_t fslspclk = 0;
+ 	uint32_t frint = 0;
+-	bool hs_phy = (usb_dwc2_get_ghwcfg2_hsphytype(ghwcfg2) != USB_DWC2_GHWCFG2_HSPHYTYPE_NO_HS);
++	bool hs_phy = !dwc2_uses_fs_phy(dev, ghwcfg2);
+ 
+ 	if (hs_phy) {
+ 		fslspclk = USB_DWC2_HCFG_FSLSPCLKSEL_CLK3060;
+@@ -385,7 +400,7 @@ static inline int dwc2_core_init_host_gusbcfg(const struct device *dev)
+ 		return -EIO;
+ 	}
+ 
+-	if (usb_dwc2_get_ghwcfg2_hsphytype(ghwcfg2) == USB_DWC2_GHWCFG2_HSPHYTYPE_NO_HS) {
++	if (dwc2_uses_fs_phy(dev, ghwcfg2)) {
+ 		/* Select FS PHY */
+ 		LOG_DBG("Fullspeed PHY init");
+ 		sys_set_bits((mem_addr_t)&base->gusbcfg, USB_DWC2_GUSBCFG_PHYSEL_USB11);
+@@ -2218,7 +2233,7 @@ static void uhc_dwc2_isr_handler(const struct device *dev)
+ 		if (hprt & USB_DWC2_HPRT_PRTENCHNG) {
+ 			if (hprt & USB_DWC2_HPRT_PRTENA) {
+ 				/* Configure Host timings */
+-				dwc2_config_timings(base);
++				dwc2_config_timings(dev);
+ 				/* Give port enable semaphore to unlock bus reset sequence */
+ 				k_sem_give(&priv->sem_port_enabled);
+ 			} else {
+diff --git a/drivers/usb/uhc/uhc_dwc2.h b/drivers/usb/uhc/uhc_dwc2.h
+index 20b7e2ea484..f7790616e45 100644
+--- a/drivers/usb/uhc/uhc_dwc2.h
++++ b/drivers/usb/uhc/uhc_dwc2.h
+@@ -21,6 +21,8 @@ struct usb_dwc2_reg *uhc_dwc2_get_base(const struct device *dev);
+ 
+ /* Vendor quirks per driver instance */
+ struct uhc_dwc2_vendor_quirks {
++	/* Use the FS PHY even if GHWCFG2 reports a HS PHY interface */
++	bool force_fs_phy;
+ 	/* Called on uhc_dwc2_preinit() after the thread is initialized */
+ 	int (*post_preinit)(const struct device *dev);
+ 	/* Called at the beginning of uhc_dwc2_init(), before controller is initialized  */
+
+base-commit: add26c03d61f469481fefca6256da82a3aff831a

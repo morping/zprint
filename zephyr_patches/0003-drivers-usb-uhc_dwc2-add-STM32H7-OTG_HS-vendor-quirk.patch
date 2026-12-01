@@ -1,0 +1,178 @@
+From 0436a6cb860bd04c90b973ce497fe5d26986e416 Mon Sep 17 00:00:00 2001
+From: Mario Paja <mariopaja@hotmail.com>
+Date: Tue, 1 Dec 2026 13:52:52 +0100
+Subject: [PATCH 3/4] drivers: usb: uhc_dwc2: add STM32H7 OTG_HS vendor quirks
+
+Support host mode on the STM32H7 OTG_HS controller with its built-in
+full-speed PHY. The quirks enable the USB supply and clocks, apply the pin
+configuration, disable the ULPI clock in sleep mode, select the full-speed
+PHY before the core reset and power up the transceiver.
+---
+ drivers/usb/uhc/Kconfig.dwc2                |   2 +
+ drivers/usb/uhc/uhc_dwc2.h                  |   4 +
+ drivers/usb/uhc/uhc_dwc2_stm32h7_otghs_fs.h | 128 ++++++++++++++++++++
+ 3 files changed, 134 insertions(+)
+ create mode 100644 drivers/usb/uhc/uhc_dwc2_stm32h7_otghs_fs.h
+
+diff --git a/drivers/usb/uhc/Kconfig.dwc2 b/drivers/usb/uhc/Kconfig.dwc2
+index 61772f15132..fd670d7c54a 100644
+--- a/drivers/usb/uhc/Kconfig.dwc2
++++ b/drivers/usb/uhc/Kconfig.dwc2
+@@ -6,6 +6,8 @@ config UHC_DWC2
+ 	default y
+ 	depends on DT_HAS_SNPS_DWC2_ENABLED
+ 	select EVENTS
++	select STM32_USB_COMMON if DT_HAS_ST_STM32H7_OTGHS_FS_DWC2_ENABLED
++	select PINCTRL if DT_HAS_ST_STM32H7_OTGHS_FS_DWC2_ENABLED
+ 	select REGULATOR if SOC_SERIES_NRF54L || SOC_SERIES_NRF71
+ 	help
+ 	  DWC2 USB host controller driver.
+diff --git a/drivers/usb/uhc/uhc_dwc2.h b/drivers/usb/uhc/uhc_dwc2.h
+index f7790616e45..dee17c6198c 100644
+--- a/drivers/usb/uhc/uhc_dwc2.h
++++ b/drivers/usb/uhc/uhc_dwc2.h
+@@ -78,6 +78,10 @@ struct uhc_dwc2_config {
+ #include "uhc_dwc2_esp32_usb_otg_hs.h"
+ #endif
+ 
++#if DT_HAS_COMPAT_STATUS_OKAY(st_stm32h7_otghs_fs_dwc2)
++#include "uhc_dwc2_stm32h7_otghs_fs.h"
++#endif
++
+ #if DT_HAS_COMPAT_STATUS_OKAY(nordic_nrf_usbhs_nrf54l)
+ #include "uhc_dwc2_nrf_usbhs_nrf54l.h"
+ #endif
+diff --git a/drivers/usb/uhc/uhc_dwc2_stm32h7_otghs_fs.h b/drivers/usb/uhc/uhc_dwc2_stm32h7_otghs_fs.h
+new file mode 100644
+index 00000000000..6aff03ed6c3
+--- /dev/null
++++ b/drivers/usb/uhc/uhc_dwc2_stm32h7_otghs_fs.h
+@@ -0,0 +1,128 @@
++/*
++ * Copyright (c) 2026 Mario Paja
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++#ifndef ZEPHYR_DRIVERS_USB_UHC_DWC2_STM32H7_OTGHS_FS_H
++#define ZEPHYR_DRIVERS_USB_UHC_DWC2_STM32H7_OTGHS_FS_H
++
++#include <stm32_ll_bus.h>
++#include <stm32_usb_common.h>
++#include <zephyr/drivers/clock_control/stm32_clock_control.h>
++#include <zephyr/drivers/pinctrl.h>
++#include <zephyr/sys/sys_io.h>
++
++struct stm32h7_otghs_fs_config {
++	const struct stm32_pclken *pclken;
++	const struct pinctrl_dev_config *pcfg;
++};
++
++static int stm32h7_otghs_fs_pre_init(const struct device *dev)
++{
++	const struct stm32h7_otghs_fs_config *const cfg = UHC_DWC2_QUIRK_CONFIG(dev);
++	const struct device *const clk = DEVICE_DT_GET(STM32_CLOCK_CONTROL_NODE);
++	struct usb_dwc2_reg *base;
++	uint32_t rate;
++	int ret;
++
++	if (!device_is_ready(clk)) {
++		return -ENODEV;
++	}
++
++	ret = stm32_usb_pwr_enable();
++	if (ret != 0) {
++		return ret;
++	}
++
++	/* pclken[1] is the 48 MHz kernel clock of the FS PHY */
++	ret = clock_control_configure(clk, (void *)&cfg->pclken[1], NULL);
++	if (ret != 0) {
++		return ret;
++	}
++
++	ret = clock_control_get_rate(clk, (void *)&cfg->pclken[1], &rate);
++	if (ret != 0) {
++		return ret;
++	}
++
++	if (rate != MHZ(48)) {
++		return -ENOTSUP;
++	}
++
++	ret = clock_control_on(clk, (void *)&cfg->pclken[0]);
++	if (ret != 0) {
++		return ret;
++	}
++
++	/* With the FS PHY the core stalls in CPU sleep if the ULPI clock is left on */
++	LL_AHB1_GRP1_DisableClockSleep(LL_AHB1_GRP1_PERIPH_USB1OTGHSULPI);
++
++	ret = pinctrl_apply_state(cfg->pcfg, PINCTRL_STATE_DEFAULT);
++	if (ret != 0) {
++		return ret;
++	}
++
++	/* The PHY has to be selected before the core soft reset */
++	base = uhc_dwc2_get_base(dev);
++	sys_set_bits((mem_addr_t)&base->gusbcfg, USB_DWC2_GUSBCFG_PHYSEL_USB11);
++
++	return 0;
++}
++
++static int stm32h7_otghs_fs_pre_enable(const struct device *dev)
++{
++	struct usb_dwc2_reg *const base = uhc_dwc2_get_base(dev);
++
++	/* Power up the transceiver. VBUS sensing stays off in host mode. */
++	sys_set_bits((mem_addr_t)&base->ggpio, USB_DWC2_GGPIO_STM32_PWRDWN);
++
++	return 0;
++}
++
++static int stm32h7_otghs_fs_disable(const struct device *dev)
++{
++	struct usb_dwc2_reg *const base = uhc_dwc2_get_base(dev);
++
++	sys_clear_bits((mem_addr_t)&base->ggpio, USB_DWC2_GGPIO_STM32_PWRDWN);
++
++	return 0;
++}
++
++static int stm32h7_otghs_fs_shutdown(const struct device *dev)
++{
++	const struct stm32h7_otghs_fs_config *const cfg = UHC_DWC2_QUIRK_CONFIG(dev);
++	const struct device *const clk = DEVICE_DT_GET(STM32_CLOCK_CONTROL_NODE);
++	int ret;
++
++	ret = clock_control_off(clk, (void *)&cfg->pclken[0]);
++	if (ret != 0) {
++		return ret;
++	}
++
++	return stm32_usb_pwr_disable();
++}
++
++#define QUIRK_STM32H7_OTGHS_FS_DEFINE(n)					\
++	PINCTRL_DT_INST_DEFINE(n);						\
++										\
++	static const struct stm32_pclken pclken_##n[] = STM32_DT_INST_CLOCKS(n);\
++										\
++	static const struct stm32h7_otghs_fs_config uhc_dwc2_quirk_config_##n = {\
++		.pclken = pclken_##n,						\
++		.pcfg = PINCTRL_DT_INST_DEV_CONFIG_GET(n),			\
++	};									\
++										\
++	static uint8_t uhc_dwc2_quirk_data_##n;					\
++										\
++	static const struct uhc_dwc2_vendor_quirks uhc_dwc2_vendor_quirks_##n = {\
++		.force_fs_phy = true,						\
++		.pre_init = stm32h7_otghs_fs_pre_init,				\
++		.pre_enable = stm32h7_otghs_fs_pre_enable,			\
++		.disable = stm32h7_otghs_fs_disable,				\
++		.shutdown = stm32h7_otghs_fs_shutdown,				\
++	};
++
++DT_INST_FOREACH_STATUS_OKAY(QUIRK_STM32H7_OTGHS_FS_DEFINE)
++
++#endif /* ZEPHYR_DRIVERS_USB_UHC_DWC2_STM32H7_OTGHS_FS_H */

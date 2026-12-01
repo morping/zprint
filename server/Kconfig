@@ -1,0 +1,16 @@
+# Copyright (c) 2026 Mario Paja
+# SPDX-License-Identifier: Apache-2.0
+
+config WIFI_SSID
+	string "Wi-Fi network name"
+
+config WIFI_PSK
+	string "Wi-Fi WPA2 password"
+
+config APP_DEBUG_NO_SLEEP
+	bool "Never sleep, for debugging"
+	select ARM_ON_ENTER_CPU_IDLE_HOOK
+	help
+	  J-Link cannot attach to a sleeping STM32H747 without resetting it.
+
+source "Kconfig.zephyr"

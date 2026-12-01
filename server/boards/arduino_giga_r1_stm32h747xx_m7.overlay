@@ -1,0 +1,55 @@
+/*
+ * Copyright (c) 2026 Mario Paja
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/ {
+	chosen {
+		zephyr,dtcm = &dtcm;
+		/delete-property/ zephyr,console;
+		/delete-property/ zephyr,shell-uart;
+		/delete-property/ zephyr,uart-mcumgr;
+		/delete-property/ zephyr,bt-mon-uart;
+		/delete-property/ zephyr,bt-c2h-uart;
+	};
+};
+
+/* The USB-C device port is not used by this test */
+/delete-node/ &board_cdc_acm_uart;
+
+&usbotg_fs {
+	status = "disabled";
+};
+
+/* USB-A port: OTG_HS with its built-in full-speed PHY */
+zephyr_uhc0: &usbotg_hs {
+	compatible = "st,stm32h7-otghs-fs-dwc2", "snps,dwc2";
+	interrupts = <77 0>;
+	/delete-property/ interrupt-names;
+	/delete-property/ num-bidir-endpoints;
+	/delete-property/ ram-size;
+	/delete-property/ maximum-speed;
+	pinctrl-0 = <&usb_otg_hs_dm_pb14 &usb_otg_hs_dp_pb15>;
+	pinctrl-names = "default";
+	/* GHWCFGx as read from the board */
+	num-in-eps = <9>;
+	num-out-eps = <9>;
+	ghwcfg1 = <0x00000000>;
+	ghwcfg2 = <0x229fe190>;
+	ghwcfg4 = <0xe3f00030>;
+	/* Device mode only, required by the binding */
+	g-rx-fifo-size = <64>;
+	g-np-tx-fifo-size = <16>;
+	g-tx-fifo-size = <16 16 16 16 16 16 16 16>;
+	status = "okay";
+};
+
+&gpioa {
+	/* 5 V switch of the USB-A port: never connect that port to a computer */
+	usb-a-vbus-hog {
+		gpio-hog;
+		gpios = <15 GPIO_ACTIVE_HIGH>;
+		output-high;
+	};
+};

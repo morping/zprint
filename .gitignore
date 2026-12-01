@@ -1,0 +1,8 @@
+build/
+# Wi-Fi password
+private.conf
+# board flash images and logs with local addresses
+backup/
+*.log
+__pycache__/
+.cache/

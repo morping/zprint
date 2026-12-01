@@ -1,0 +1,392 @@
+From 6ac094fc04178bc24dd51365c5ae40669e6b6262 Mon Sep 17 00:00:00 2001
+From: Mario Paja <mariopaja@hotmail.com>
+Date: Tue, 1 Dec 2026 14:41:29 +0100
+Subject: [PATCH 4/4] net: dns_sd: support service subtypes
+
+Queries for "<sub>._sub.<service>.<proto>.<domain>" were ignored, so a
+service could not be found by selective instance enumeration (RFC 6763,
+section 7.1). Apple devices for example only list printers answering to the
+"_universal" subtype of "_ipp._tcp".
+
+Add an optional subtype to the DNS-SD record together with a registration
+macro, and answer PTR queries for it with a record named after the queried
+subtype.
+---
+ include/zephyr/net/dns_sd.h         | 30 ++++++++++++++++
+ subsys/net/lib/dns/dns_sd.c         | 53 +++++++++++++++++++++++------
+ subsys/net/lib/dns/dns_sd.h         | 12 +++++++
+ subsys/net/lib/dns/mdns_responder.c | 37 +++++++++++++++++---
+ tests/net/lib/dns_sd/src/main.c     | 41 ++++++++++++++++++----
+ 5 files changed, 152 insertions(+), 21 deletions(-)
+
+diff --git a/include/zephyr/net/dns_sd.h b/include/zephyr/net/dns_sd.h
+index ff888816d5c..99ee750397c 100644
+--- a/include/zephyr/net/dns_sd.h
++++ b/include/zephyr/net/dns_sd.h
+@@ -193,6 +193,34 @@ extern "C" {
+ 	DNS_SD_REGISTER_SERVICE(id, instance, service, "_udp", domain,	 \
+ 				text, &id ## _port)
+ 
++/**
++ * @brief Register a TCP service with a subtype for DNS Service Discovery
++ *
++ * Like @ref DNS_SD_REGISTER_TCP_SERVICE, the service additionally answers
++ * Selective Instance Enumeration queries for @p _subtype, see @rfc{6763,section-7.1}.
++ *
++ * @param id variable name for the DNS-SD service record
++ * @param _instance name of the service instance such as "My Printer"
++ * @param _service name of the service, such as "_ipp"
++ * @param _subtype name of the subtype, such as "_universal"
++ * @param _domain the domain of the service, such as "local"
++ * @param _text information for the DNS TXT record
++ * @param _port the port number that this service will use
++ */
++#define DNS_SD_REGISTER_TCP_SERVICE_SUBTYPE(id, _instance, _service, _subtype,	\
++					    _domain, _text, _port)		\
++	static const uint16_t id ## _port = sys_cpu_to_be16(_port);		\
++	static const STRUCT_SECTION_ITERABLE(dns_sd_rec, id) = {		\
++		.instance = _instance,						\
++		.service = _service,						\
++		.proto = "_tcp",						\
++		.domain = _domain,						\
++		.text = (const char *)_text,					\
++		.text_size = sizeof(_text) - 1,					\
++		.port = &id ## _port,						\
++		.subtype = _subtype,						\
++	}
++
+ /** Empty DNS-SD TXT specifier */
+ #define DNS_SD_EMPTY_TXT dns_sd_empty_txt
+ 
+@@ -227,6 +255,8 @@ struct dns_sd_rec {
+ 	size_t text_size;
+ 	/** A pointer to the port number used by the service */
+ 	const uint16_t *port;
++	/** Optional "<sub>" of a service subtype such as "_universal", or NULL */
++	const char *subtype;
+ };
+ 
+ /** @cond INTERNAL_HIDDEN */
+diff --git a/subsys/net/lib/dns/dns_sd.c b/subsys/net/lib/dns/dns_sd.c
+index ade7b929280..80754cfe1b6 100644
+--- a/subsys/net/lib/dns/dns_sd.c
++++ b/subsys/net/lib/dns/dns_sd.c
+@@ -42,7 +42,7 @@ static int add_ptr_record(const struct dns_sd_rec *inst, uint32_t ttl,
+ 			  uint16_t buf_size,
+ 			  uint16_t *service_offset,
+ 			  uint16_t *instance_offset,
+-			  uint16_t *domain_offset);
++			  uint16_t *domain_offset, const char *subtype);
+ static int add_txt_record(const struct dns_sd_rec *inst, uint32_t ttl,
+ 			  uint16_t instance_offset, uint8_t *buf,
+ 			  uint16_t buf_offset, uint16_t buf_size);
+@@ -357,7 +357,7 @@ int add_a_record(const struct dns_sd_rec *inst, uint32_t ttl,
+ int add_ptr_record(const struct dns_sd_rec *inst, uint32_t ttl,
+ 		   uint8_t *buf, uint16_t buf_offset, uint16_t buf_size,
+ 		   uint16_t *service_offset, uint16_t *instance_offset,
+-		   uint16_t *domain_offset)
++		   uint16_t *domain_offset, const char *subtype)
+ {
+ 	uint8_t i;
+ 	int name_size;
+@@ -367,6 +367,8 @@ int add_ptr_record(const struct dns_sd_rec *inst, uint32_t ttl,
+ 	uint16_t dom_offs;
+ 	size_t label_size;
+ 	uint16_t sp_size;
++	/* Length of the "<sub>._sub" labels in front of the service name */
++	uint16_t sub_size = 0;
+ 	uint16_t offset = buf_offset;
+ 	const char *labels[] = {
+ 		inst->instance,
+@@ -382,6 +384,11 @@ int add_ptr_record(const struct dns_sd_rec *inst, uint32_t ttl,
+ 
+ 	sp_size = service_proto_size(inst);
+ 
++	if (subtype != NULL) {
++		sub_size = DNS_LABEL_LEN_SIZE + strlen(subtype) +
++			   DNS_LABEL_LEN_SIZE + sizeof("_sub") - 1;
++	}
++
+ 	/*
+ 	 * Next, calculate that there is enough space in the buffer.
+ 	 *
+@@ -397,7 +404,7 @@ int add_ptr_record(const struct dns_sd_rec *inst, uint32_t ttl,
+ 	 */
+ 	name_size =
+ 		/* uncompressed. e.g. "._foo._tcp.local." */
+-		sp_size +
++		sub_size + sp_size +
+ 		sizeof(*rr)
+ 		/* compressed e.g. .My Foo" followed by (DNS_SD_PTR_MASK | 0x0abc) */
+ 		+ 1 + strlen(inst->instance) + 2;
+@@ -415,14 +422,14 @@ int add_ptr_record(const struct dns_sd_rec *inst, uint32_t ttl,
+ 		return -E2BIG;
+ 	}
+ 
+-	inst_offs = offset + sp_size + sizeof(*rr);
++	inst_offs = offset + sub_size + sp_size + sizeof(*rr);
+ 	if ((inst_offs & DNS_SD_PTR_MASK) != 0) {
+ 		NET_DBG("offset %u too big for message compression",
+ 			inst_offs);
+ 		return -E2BIG;
+ 	}
+ 
+-	dom_offs = offset + sp_size - 1 -
++	dom_offs = offset + sub_size + sp_size - 1 -
+ 		   strlen(inst->domain) - 1;
+ 
+ 	/* Finally, write output with confidence that doing so is safe */
+@@ -431,6 +438,20 @@ int add_ptr_record(const struct dns_sd_rec *inst, uint32_t ttl,
+ 	*instance_offset = inst_offs;
+ 	*domain_offset = dom_offs;
+ 
++	if (subtype != NULL) {
++		const char *const sub_labels[] = {subtype, "_sub"};
++
++		ARRAY_FOR_EACH(sub_labels, j) {
++			label_size = strlen(sub_labels[j]);
++			buf[offset++] = label_size;
++			memcpy(&buf[offset], sub_labels[j], label_size);
++			offset += label_size;
++		}
++
++		/* Further records refer to the service name after the subtype */
++		*service_offset = offset;
++	}
++
+ 	/* copy the service name. e.g. "._foo._tcp.local." */
+ 	for (i = 1; i < ARRAY_SIZE(labels); ++i) {
+ 		label_size = strlen(labels[i]);
+@@ -443,7 +464,7 @@ int add_ptr_record(const struct dns_sd_rec *inst, uint32_t ttl,
+ 		}
+ 	}
+ 
+-	__ASSERT_NO_MSG(svc_offs + sp_size == offset);
++	__ASSERT_NO_MSG(svc_offs + sub_size + sp_size == offset);
+ 
+ 	rr = (struct dns_rr *)&buf[offset];
+ 	rr->type = net_htons(DNS_RR_TYPE_PTR);
+@@ -463,7 +484,7 @@ int add_ptr_record(const struct dns_sd_rec *inst, uint32_t ttl,
+ 	memcpy(&buf[offset], inst->instance, label_size);
+ 	offset += label_size;
+ 
+-	svc_offs |= DNS_SD_PTR_MASK;
++	svc_offs = *service_offset | DNS_SD_PTR_MASK;
+ 	svc_offs = net_htons(svc_offs);
+ 	memcpy(&buf[offset], &svc_offs, sizeof(svc_offs));
+ 	offset += sizeof(svc_offs);
+@@ -828,9 +849,11 @@ static inline bool port_in_use(uint16_t proto, uint16_t port, const struct net_i
+ #endif /* CONFIG_NET_TEST */
+ 
+ 
+-int dns_sd_handle_ptr_query(struct net_if *iface, const struct dns_sd_rec *inst,
+-			    const struct net_in_addr *addr4, const struct net_in6_addr *addr6,
+-			    uint8_t *buf, uint16_t buf_size, bool announce)
++int dns_sd_handle_subtype_ptr_query(struct net_if *iface, const struct dns_sd_rec *inst,
++				    const struct net_in_addr *addr4,
++				    const struct net_in6_addr *addr6,
++				    uint8_t *buf, uint16_t buf_size, bool announce,
++				    const char *subtype)
+ {
+ 	/*
+ 	 * RFC 6763 Section 12.1
+@@ -899,7 +922,7 @@ int dns_sd_handle_ptr_query(struct net_if *iface, const struct dns_sd_rec *inst,
+ 
+ 	/* first add the answer record */
+ 	r = add_ptr_record(inst, DNS_SD_PTR_TTL, buf, offset, buf_size, &service_offset,
+-			   &instance_offset, &domain_offset);
++			   &instance_offset, &domain_offset, subtype);
+ 	if (r < 0) {
+ 		return r; /* LCOV_EXCL_LINE */
+ 	}
+@@ -981,6 +1004,14 @@ int dns_sd_handle_ptr_query(struct net_if *iface, const struct dns_sd_rec *inst,
+ 	return offset;
+ }
+ 
++int dns_sd_handle_ptr_query(struct net_if *iface, const struct dns_sd_rec *inst,
++			    const struct net_in_addr *addr4, const struct net_in6_addr *addr6,
++			    uint8_t *buf, uint16_t buf_size, bool announce)
++{
++	return dns_sd_handle_subtype_ptr_query(iface, inst, addr4, addr6, buf, buf_size,
++					       announce, NULL);
++}
++
+ int dns_sd_handle_service_type_enum(const struct dns_sd_rec *inst, const struct net_in_addr *addr4,
+ 				    const struct net_in6_addr *addr6, uint8_t *buf,
+ 				    uint16_t buf_size)
+diff --git a/subsys/net/lib/dns/dns_sd.h b/subsys/net/lib/dns/dns_sd.h
+index 87ddd5ab8e1..67116bbe8cf 100644
+--- a/subsys/net/lib/dns/dns_sd.h
++++ b/subsys/net/lib/dns/dns_sd.h
+@@ -145,6 +145,18 @@ int dns_sd_handle_ptr_query(struct net_if *iface, const struct dns_sd_rec *inst,
+ 	const struct net_in_addr *addr4, const struct net_in6_addr *addr6,
+ 	uint8_t *buf, uint16_t buf_size, bool announce);
+ 
++/**
++ * @brief Handle a DNS PTR Query for a service subtype
++ *
++ * Same as @ref dns_sd_handle_ptr_query, but the PTR record is named
++ * "<subtype>._sub.<service>.<proto>.<domain>", see RFC 6763 Section 7.1.
++ *
++ * @param subtype the "<sub>" label, or NULL for a plain service query
++ */
++int dns_sd_handle_subtype_ptr_query(struct net_if *iface, const struct dns_sd_rec *inst,
++	const struct net_in_addr *addr4, const struct net_in6_addr *addr6,
++	uint8_t *buf, uint16_t buf_size, bool announce, const char *subtype);
++
+ /**
+  * @brief Handle a DNS SRV Query with DNS Service Discovery
+  *
+diff --git a/subsys/net/lib/dns/mdns_responder.c b/subsys/net/lib/dns/mdns_responder.c
+index c6974c7b0e5..57a1c1c93fa 100644
+--- a/subsys/net/lib/dns/mdns_responder.c
++++ b/subsys/net/lib/dns/mdns_responder.c
+@@ -720,6 +720,11 @@ static void send_sd_response(int sock,
+ 	 */
+ 	char proto_buf[DNS_SD_DOMAIN_MAX_SIZE + 1];
+ 	char domain_buf[DNS_SD_DOMAIN_MAX_SIZE + 1];
++	char subtype_buf[DNS_SD_SERVICE_MAX_SIZE + 1];
++	const char *subtype = NULL;
++	const char *name;
++	const char *sub;
++	size_t name_len;
+ 	char *label[4];
+ 	size_t size[] = {
+ 		ARRAY_SIZE(instance_buf),
+@@ -792,7 +797,27 @@ static void send_sd_response(int sock,
+ 	 * any compression pointer (RFC 1035 4.1.4) avahi uses on questions after the
+ 	 * first in a batched query.
+ 	 */
+-	ret = dns_sd_query_extract(result->data, result->len, &filter, label, size, &n);
++	name = result->data;
++	name_len = result->len;
++
++	/* "<sub>._sub.<service>...": remember the subtype and match the service */
++	sub = strstr(name, "._sub.");
++	if (qtype == DNS_RR_TYPE_PTR && sub != NULL) {
++		size_t len = sub - name;
++
++		if (len == 0 || len >= sizeof(subtype_buf)) {
++			return;
++		}
++
++		/* The response overwrites the query name, keep a copy */
++		memcpy(subtype_buf, name, len);
++		subtype_buf[len] = '\0';
++		subtype = subtype_buf;
++		name_len -= len + sizeof("._sub.") - 1;
++		name = sub + sizeof("._sub.") - 1;
++	}
++
++	ret = dns_sd_query_extract(name, name_len, &filter, label, size, &n);
+ 	if (ret < 0) {
+ 		NET_DBG("unable to extract query (%d)", ret);
+ 		return;
+@@ -848,7 +873,9 @@ static void send_sd_response(int sock,
+ 		}
+ 
+ 		/* Checks validity and then compare */
+-		if (dns_sd_rec_match(record, &filter)) {
++		if (dns_sd_rec_match(record, &filter) &&
++		    (subtype == NULL || (record->subtype != NULL &&
++					 strcasecmp(record->subtype, subtype) == 0))) {
+ 			NET_DBG("matched query: %s.%s.%s.%s port: %u",
+ 				record->instance, record->service,
+ 				record->proto, record->domain,
+@@ -859,8 +886,10 @@ static void send_sd_response(int sock,
+ 				ret = dns_sd_handle_service_type_enum(record, addr4, addr6,
+ 								      result->data, result_size);
+ 			} else if (qtype == DNS_RR_TYPE_PTR) {
+-				ret = dns_sd_handle_ptr_query(iface, record, addr4, addr6,
+-							      result->data, result_size, false);
++				ret = dns_sd_handle_subtype_ptr_query(iface, record, addr4, addr6,
++								      result->data,
++								      result_size, false,
++								      subtype);
+ 			} else if (qtype == DNS_RR_TYPE_SRV) {
+ 				ret = dns_sd_handle_srv_query(iface, record, addr4, addr6,
+ 							      result->data, result_size);
+diff --git a/tests/net/lib/dns_sd/src/main.c b/tests/net/lib/dns_sd/src/main.c
+index fa62e41a32d..1ac83103a96 100644
+--- a/tests/net/lib/dns_sd/src/main.c
++++ b/tests/net/lib/dns_sd/src/main.c
+@@ -29,7 +29,7 @@ extern int add_ptr_record(const struct dns_sd_rec *inst, uint32_t ttl,
+ 			  uint16_t buf_size,
+ 			  uint16_t *service_offset,
+ 			  uint16_t *instance_offset,
+-			  uint16_t *domain_offset);
++			  uint16_t *domain_offset, const char *subtype);
+ extern int add_txt_record(const struct dns_sd_rec *inst, uint32_t ttl,
+ 			  uint16_t instance_offset, uint8_t *buf,
+ 			  uint16_t buf_offset, uint16_t buf_size);
+@@ -286,7 +286,7 @@ ZTEST(dns_sd, test_add_ptr_record)
+ 					sizeof(actual_buf),
+ 					&service_offset,
+ 					&instance_offset,
+-					&domain_offset);
++					&domain_offset, NULL);
+ 
+ 	zassert_equal(actual_int, expected_int, "");
+ 
+@@ -309,28 +309,57 @@ ZTEST(dns_sd, test_add_ptr_record)
+ 					      actual_int,
+ 					      &service_offset,
+ 					      &instance_offset,
+-					      &domain_offset), "");
++					      &domain_offset, NULL), "");
+ 
+ 	/* buffer too small failure */
+ 	zassert_equal(-ENOSPC, add_ptr_record(&nasxxxxxx, ttl,
+ 					      actual_buf, offset, 0,
+ 					      &service_offset,
+ 					      &instance_offset,
+-					      &domain_offset), "");
++					      &domain_offset, NULL), "");
+ 
+ 	/* offset too big for message compression (service) */
+ 	zassert_equal(-E2BIG, add_ptr_record(&nasxxxxxx, ttl,
+ 					     actual_buf, DNS_SD_PTR_MASK,
+ 					     0xffff, &service_offset,
+ 					     &instance_offset,
+-					     &domain_offset), "");
++					     &domain_offset, NULL), "");
+ 
+ 	/* offset too big for message compression (instance) */
+ 	zassert_equal(-E2BIG, add_ptr_record(&nasxxxxxx, ttl,
+ 					     actual_buf, 0x3fff,
+ 					     0xffff, &service_offset,
+ 					     &instance_offset,
+-					     &domain_offset), "");
++					     &domain_offset, NULL), "");
++}
++
++/** A subtype PTR record is the plain one with "<sub>._sub" in front */
++ZTEST(dns_sd, test_add_subtype_ptr_record)
++{
++	static const uint8_t prefix[] = "\x0a_universal\x04_sub";
++	const uint16_t prefix_size = sizeof(prefix) - 1;
++	static uint8_t plain[BUFSZ];
++	static uint8_t sub[BUFSZ];
++	uint16_t svc, inst, dom, sub_svc, sub_inst, sub_dom;
++	int plain_len, sub_len;
++
++	DNS_SD_REGISTER_TCP_SERVICE(rec, "NAS", "_http", "local", DNS_SD_EMPTY_TXT, CONST_PORT);
++
++	plain_len = add_ptr_record(&rec, 4500, plain, 12, sizeof(plain), &svc, &inst, &dom,
++				   NULL);
++	sub_len = add_ptr_record(&rec, 4500, sub, 12, sizeof(sub), &sub_svc, &sub_inst,
++				 &sub_dom, "_universal");
++
++	zassert_true(plain_len > 0);
++	zassert_equal(sub_len, plain_len + prefix_size);
++	zassert_equal(sub_svc, svc + prefix_size);
++	zassert_equal(sub_inst, inst + prefix_size);
++	zassert_equal(sub_dom, dom + prefix_size);
++	zassert_mem_equal(&sub[12], prefix, prefix_size);
++	/* everything up to the trailing compression pointer is unchanged */
++	zassert_mem_equal(&sub[12 + prefix_size], &plain[12], plain_len - 2);
++	/* the pointer skips the subtype labels */
++	zassert_equal(sys_get_be16(&sub[12 + sub_len - 2]), DNS_SD_PTR_MASK | sub_svc);
+ }
+ 
+ /** Test for @ref add_txt_record */

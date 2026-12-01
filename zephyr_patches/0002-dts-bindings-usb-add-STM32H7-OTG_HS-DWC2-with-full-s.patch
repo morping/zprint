@@ -1,0 +1,43 @@
+From 1947379476b9520b6899a03ecc272506aa49f274 Mon Sep 17 00:00:00 2001
+From: Mario Paja <mariopaja@hotmail.com>
+Date: Tue, 1 Dec 2026 13:52:52 +0100
+Subject: [PATCH 2/4] dts: bindings: usb: add STM32H7 OTG_HS DWC2 with
+ full-speed PHY
+
+Add a binding for the STM32H7 OTG_HS controller used with its built-in
+full-speed PHY by the DWC2 drivers.
+---
+ .../usb/st,stm32h7-otghs-fs-dwc2.yaml         | 24 +++++++++++++++++++
+ 1 file changed, 24 insertions(+)
+ create mode 100644 dts/bindings/usb/st,stm32h7-otghs-fs-dwc2.yaml
+
+diff --git a/dts/bindings/usb/st,stm32h7-otghs-fs-dwc2.yaml b/dts/bindings/usb/st,stm32h7-otghs-fs-dwc2.yaml
+new file mode 100644
+index 00000000000..ad121b948b0
+--- /dev/null
++++ b/dts/bindings/usb/st,stm32h7-otghs-fs-dwc2.yaml
+@@ -0,0 +1,24 @@
++# Copyright (c) 2026 Mario Paja
++# SPDX-License-Identifier: Apache-2.0
++
++description: |
++  STM32H7 OTG_HS controller (DWC2 compatible) used with its built-in
++  full-speed PHY.
++
++compatible: "st,stm32h7-otghs-fs-dwc2"
++
++include: ["snps,dwc2.yaml", pinctrl-device.yaml]
++
++properties:
++  clocks:
++    required: true
++    description: AHB bus clock, followed by the 48 MHz USB kernel clock.
++
++  pinctrl-0:
++    required: true
++
++  pinctrl-names:
++    required: true
++
++  phys:
++    dependency-mode: child-ignore
